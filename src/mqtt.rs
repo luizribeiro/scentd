@@ -67,29 +67,46 @@ impl Default for ActivityTracker {
 }
 
 pub fn get_mqtt_client() -> (AsyncClient, EventLoop) {
-    let mqttoptions = mqtt_options_from(|key| std::env::var(key).ok());
-    let (host, port) = mqttoptions.broker_address();
-    info!("Connecting to MQTT broker at {}:{}", host, port);
-    AsyncClient::new(mqttoptions, 10)
+    let settings = MqttSettings::from_env(|key| std::env::var(key).ok());
+    info!(
+        "Connecting to MQTT broker at {}:{}",
+        settings.host, settings.port
+    );
+    AsyncClient::new(settings.options(), 10)
 }
 
-fn mqtt_options_from(env: impl Fn(&str) -> Option<String>) -> MqttOptions {
-    let host = env("MQTT_HOST").unwrap_or_else(|| "localhost".to_string());
-    let port: u16 = env("MQTT_PORT")
-        .and_then(|port| port.parse().ok())
-        .unwrap_or(1883);
+#[derive(Debug, PartialEq)]
+struct MqttSettings {
+    host: String,
+    port: u16,
+    credentials: Option<(String, String)>,
+    tls: bool,
+}
 
-    let mut mqttoptions = MqttOptions::new("scentd", host, port);
-    mqttoptions.set_keep_alive(Duration::from_secs(60));
-
-    if let Some(username) = env("MQTT_USERNAME") {
-        mqttoptions.set_credentials(username, env("MQTT_PASSWORD").unwrap_or_default());
+impl MqttSettings {
+    fn from_env(env: impl Fn(&str) -> Option<String>) -> Self {
+        Self {
+            host: env("MQTT_HOST").unwrap_or_else(|| "localhost".to_string()),
+            port: env("MQTT_PORT")
+                .and_then(|port| port.parse().ok())
+                .unwrap_or(1883),
+            credentials: env("MQTT_USERNAME")
+                .map(|username| (username, env("MQTT_PASSWORD").unwrap_or_default())),
+            tls: env("MQTT_TLS").is_some_and(|tls| tls == "true"),
+        }
     }
-    if env("MQTT_TLS").is_some_and(|tls| tls == "true") {
-        mqttoptions.set_transport(Transport::tls_with_default_config());
-    }
 
-    mqttoptions
+    fn options(&self) -> MqttOptions {
+        let mut mqttoptions = MqttOptions::new("scentd", self.host.clone(), self.port);
+        mqttoptions.set_keep_alive(Duration::from_secs(60));
+        if let Some((username, password)) = &self.credentials {
+            mqttoptions.set_credentials(username, password);
+        }
+        if self.tls {
+            mqttoptions.set_transport(Transport::tls_with_default_config());
+        }
+        mqttoptions
+    }
 }
 
 pub async fn publish_device_state(
@@ -826,18 +843,21 @@ mod tests {
     }
 
     #[test]
-    fn test_mqtt_options_defaults_to_anonymous_plaintext_localhost() {
-        let options = mqtt_options_from(env_from(&[]));
-
-        assert_eq!(options.broker_address(), ("localhost".to_string(), 1883));
-        assert_eq!(options.keep_alive(), Duration::from_secs(60));
-        assert_eq!(options.credentials(), None);
-        assert!(matches!(options.transport(), Transport::Tcp));
+    fn test_mqtt_settings_default_to_anonymous_plaintext_localhost() {
+        assert_eq!(
+            MqttSettings::from_env(env_from(&[])),
+            MqttSettings {
+                host: "localhost".to_string(),
+                port: 1883,
+                credentials: None,
+                tls: false,
+            }
+        );
     }
 
     #[test]
-    fn test_mqtt_options_with_credentials_and_tls() {
-        let options = mqtt_options_from(env_from(&[
+    fn test_mqtt_settings_with_credentials_and_tls() {
+        let settings = MqttSettings::from_env(env_from(&[
             ("MQTT_HOST", "krypton.i.thepromisedlan.club"),
             ("MQTT_PORT", "8883"),
             ("MQTT_USERNAME", "scentd"),
@@ -846,35 +866,54 @@ mod tests {
         ]));
 
         assert_eq!(
-            options.broker_address(),
-            ("krypton.i.thepromisedlan.club".to_string(), 8883)
+            settings,
+            MqttSettings {
+                host: "krypton.i.thepromisedlan.club".to_string(),
+                port: 8883,
+                credentials: Some(("scentd".to_string(), "hunter2".to_string())),
+                tls: true,
+            }
         );
-        assert_eq!(
-            options.credentials(),
-            Some(("scentd".to_string(), "hunter2".to_string()))
-        );
-        assert!(matches!(options.transport(), Transport::Tls(_)));
     }
 
     #[test]
-    fn test_mqtt_options_ignores_invalid_port_and_tls_values() {
-        let options = mqtt_options_from(env_from(&[
+    fn test_mqtt_settings_ignore_invalid_port_and_tls_values() {
+        let settings = MqttSettings::from_env(env_from(&[
             ("MQTT_PORT", "not-a-port"),
             ("MQTT_TLS", "yes"),
         ]));
 
-        assert_eq!(options.broker_address().1, 1883);
-        assert!(matches!(options.transport(), Transport::Tcp));
+        assert_eq!(settings.port, 1883);
+        assert!(!settings.tls);
     }
 
     #[test]
-    fn test_mqtt_options_username_without_password() {
-        let options = mqtt_options_from(env_from(&[("MQTT_USERNAME", "scentd")]));
+    fn test_mqtt_settings_username_without_password() {
+        let settings = MqttSettings::from_env(env_from(&[("MQTT_USERNAME", "scentd")]));
 
         assert_eq!(
-            options.credentials(),
+            settings.credentials,
             Some(("scentd".to_string(), String::new()))
         );
+    }
+
+    #[test]
+    fn test_mqtt_options_from_plaintext_settings() {
+        let options = MqttSettings {
+            host: "krypton".to_string(),
+            port: 1883,
+            credentials: Some(("scentd".to_string(), "hunter2".to_string())),
+            tls: false,
+        }
+        .options();
+
+        assert_eq!(options.broker_address(), ("krypton".to_string(), 1883));
+        assert_eq!(options.keep_alive(), Duration::from_secs(60));
+        assert_eq!(
+            options.credentials(),
+            Some(("scentd".to_string(), "hunter2".to_string()))
+        );
+        assert!(matches!(options.transport(), Transport::Tcp));
     }
 
     #[tokio::test]
